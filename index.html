@@ -1,0 +1,669 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>画境修复师：记忆画廊</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+  body {
+    display: grid;
+    place-items: center;
+    background: #080c15;
+    overscroll-behavior: none;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 1.4210526316));
+    height: auto;
+    touch-action: none;
+    user-select: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="1080" height="760" aria-label="画境修复师：记忆画廊"></canvas>
+<script>
+"use strict";
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = 1080, H = 760;
+const board = { x: 30, y: 30, size: 700 };
+const sidebar = { x: 760, y: 30, w: 290, h: 700 };
+const cream = "#f4e7ce", gold = "#ebc580", mutedText = "#a8b5c9", red = "#ff9b93";
+const fontFamily = 'system-ui, "Microsoft YaHei", "PingFang SC", sans-serif';
+const levels = [
+  { base: "gallery1", name: "沉没圣殿", grid: 3, limit: 180, shuffleSteps: 80, erosion: 0 },
+  { base: "gallery2", name: "霓虹雨巷", grid: 4, limit: 240, shuffleSteps: 160, erosion: 0 },
+  { base: "gallery3", name: "云端鲸歌", grid: 4, limit: 300, shuffleSteps: 200, erosion: 30 },
+  { base: "gallery4", name: "星图图书馆", grid: 5, limit: 360, shuffleSteps: 300, erosion: 20 }
+];
+const START = "START", LOADING = "LOADING", PLAYING = "PLAYING", PAUSED = "PAUSED";
+const LEVELCLEAR = "LEVELCLEAR", GAMEOVER = "GAMEOVER", VICTORY = "VICTORY";
+const particles = [];
+const emptyTotals = () => ({ time: 0, moves: 0, peeks: 0 });
+let state = START, levelIndex = 0, level = levels[0], art;
+let artworks = [], loaded = 0, completed = emptyTotals();
+let tiles = [], selected = -1, remaining = 0, moves = 0, peeks = 0;
+let peekTime = 0, cooldown = 0, peekReleased = false;
+let erosionClock = 0, erosionNotice = 0, flash = 0, shake = 0;
+let offsetX = 0, offsetY = 0, lastFrame = null;
+let audio, master, muted = false;
+
+const random = (min, max) => min + Math.random() * (max - min);
+const formatTime = seconds => {
+  const whole = Math.max(0, Math.ceil(seconds - 1e-8));
+  return String(Math.floor(whole / 60)).padStart(2, "0") + ":" +
+    String(whole % 60).padStart(2, "0");
+};
+
+function label(value, x, y, size, color = cream, weight = 500, align = "left") {
+  ctx.font = weight + " " + size + "px " + fontFamily;
+  ctx.textAlign = align;
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = color;
+  ctx.fillText(value, x, y);
+}
+
+function diamond(g, x, y, rx, ry) {
+  g.beginPath();
+  g.moveTo(x, y - ry);
+  g.lineTo(x + rx, y);
+  g.lineTo(x, y + ry);
+  g.lineTo(x - rx, y);
+  g.closePath();
+}
+
+function makeFallback(index) {
+  const source = document.createElement("canvas");
+  source.width = source.height = 1024;
+  const g = source.getContext("2d");
+  const [tone, accent, glint] = [
+    ["#1c5361", "#63d6bb", "#edd399"],
+    ["#421b60", "#ff6698", "#70e8ef"],
+    ["#324477", "#a5baff", "#ffca9d"],
+    ["#423166", "#bc8ef9", "#ffdd9a"]
+  ][index];
+  const sky = g.createLinearGradient(0, 0, 1024, 1024);
+  sky.addColorStop(0, "#070d1d");
+  sky.addColorStop(0.54, tone);
+  sky.addColorStop(1, "#100d24");
+  g.fillStyle = sky;
+  g.fillRect(0, 0, 1024, 1024);
+  for (let i = 0; i < 120; i++) {
+    const x = random(25, 999), y = random(25, 999), r = random(3, 50);
+    g.globalAlpha = random(0.13, 0.66);
+    g.fillStyle = i % 3 === 0 ? glint : accent;
+    diamond(g, x, y, r, r * random(0.24, 1.7));
+    g.fill();
+  }
+  g.globalAlpha = 0.56;
+  g.strokeStyle = glint;
+  g.lineWidth = 2;
+  for (let r = 260; r <= 440; r += 36) {
+    g.beginPath();
+    g.ellipse(512, 512, r, r * 0.62, (index - 1.5) * 0.28, 0, Math.PI * 2);
+    g.stroke();
+  }
+  g.globalAlpha = 1;
+  g.fillStyle = "#0b1229";
+  g.strokeStyle = glint;
+  g.lineWidth = 5;
+  diamond(g, 512, 496, 172, 228);
+  g.fill();
+  g.stroke();
+  g.fillStyle = accent;
+  diamond(g, 512, 484, 71, 135);
+  g.fill();
+  g.fillStyle = glint;
+  diamond(g, 512, 484, 119, 28);
+  g.fill();
+  g.lineWidth = 3;
+  g.strokeRect(24, 24, 976, 976);
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.font = "700 50px " + fontFamily;
+  g.fillStyle = "#0a1325";
+  g.fillRect(326, 768, 372, 88);
+  g.fillStyle = cream;
+  g.fillText("占位画作 " + (index + 1), 512, 812);
+  return { source, fallback: true };
+}
+
+async function loadImageWithFallback(baseName, index) {
+  for (const extension of [".png", ".jpg", ".jpeg", ".webp"]) {
+    const source = await new Promise(resolve => {
+      const image = new Image();
+      const settle = result => {
+        image.onload = image.onerror = null;
+        resolve(result);
+      };
+      image.onload = () => settle(image.naturalWidth && image.naturalHeight ? image : null);
+      // 缺图由游戏接管，浏览器仍可能显示该本地文件的加载诊断。
+      image.onerror = () => settle(null);
+      image.src = baseName + extension;
+    });
+    if (source) return { source, fallback: false };
+  }
+  return makeFallback(index);
+}
+
+async function startGame() {
+  completed = emptyTotals();
+  loaded = 0;
+  artworks = [];
+  state = LOADING;
+  artworks = await Promise.all(levels.map(async ({ base }, index) => {
+    const result = await loadImageWithFallback(base, index);
+    loaded++;
+    return result;
+  }));
+}
+
+function unlockAudio() {
+  try {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!audio && Audio) {
+      audio = new Audio();
+      master = audio.createGain();
+      master.gain.value = muted ? 0 : 1;
+      master.connect(audio.destination);
+    }
+    if (audio && audio.state === "suspended") audio.resume().catch(() => {});
+  } catch {
+    audio = master = undefined;
+  }
+}
+
+function sound(kind) {
+  if (muted || !audio || audio.state !== "running") return;
+  const notes = {
+    select: [[520, 0, 0.085]],
+    swap: [[392, 0, 0.10], [587, 0.05, 0.12]],
+    peek: [[660, 0, 0.26], [990, 0.065, 0.29]],
+    clear: [[392, 0, 0.25], [523, 0.10, 0.25], [659, 0.20, 0.26], [784, 0.32, 0.42]],
+    fail: [[196, 0, 0.25], [147, 0.18, 0.40]],
+    erosion: [[82, 0, 0.32], [55, 0.08, 0.32]]
+  }[kind];
+  const now = audio.currentTime;
+  for (const [frequency, delay, duration] of notes) {
+    const at = now + delay;
+    const osc = audio.createOscillator();
+    const gain = audio.createGain();
+    osc.type = kind === "erosion" ? "triangle" : "sine";
+    osc.frequency.setValueAtTime(frequency, at);
+    gain.gain.setValueAtTime(0.001, at);
+    gain.gain.exponentialRampToValueAtTime(0.12, at + 0.018);
+    gain.gain.exponentialRampToValueAtTime(0.001, at + duration);
+    osc.connect(gain);
+    gain.connect(master);
+    osc.onended = () => { osc.disconnect(); gain.disconnect(); };
+    osc.start(at);
+    osc.stop(at + duration + 0.015);
+  }
+}
+
+function swap(a, b) {
+  [tiles[a], tiles[b]] = [tiles[b], tiles[a]];
+}
+
+function randomSwap() {
+  const a = Math.floor(Math.random() * tiles.length);
+  let b = Math.floor(Math.random() * (tiles.length - 1));
+  if (b >= a) b++;
+  swap(a, b);
+}
+
+const solved = () => tiles.every((tileIndex, pos) => tileIndex === pos);
+
+function startLevel(index) {
+  levelIndex = index;
+  level = levels[index];
+  art = artworks[index];
+  remaining = level.limit;
+  moves = peeks = 0;
+  selected = -1;
+  peekTime = cooldown = erosionClock = erosionNotice = flash = shake = 0;
+  offsetX = offsetY = 0;
+  peekReleased = false;
+  particles.length = 0;
+  tiles = Array.from({ length: level.grid * level.grid }, (_, pos) => pos);
+  for (let i = 0; i < level.shuffleSteps; i++) randomSwap();
+  if (solved()) randomSwap();
+  state = PLAYING;
+}
+
+function burst(x, y, count, speed) {
+  for (let i = 0; i < count && particles.length < 200; i++) {
+    const angle = random(0, Math.PI * 2), velocity = random(speed * 0.25, speed);
+    const life = random(0.24, 0.76);
+    particles.push({
+      x, y, vx: Math.cos(angle) * velocity, vy: Math.sin(angle) * velocity,
+      life, total: life, size: random(1.8, 4.8), color: i % 3 ? gold : "#fff0be"
+    });
+  }
+}
+
+function checkClear() {
+  if (!solved()) return;
+  completed.time += level.limit - remaining;
+  completed.moves += moves;
+  completed.peeks += peeks;
+  state = LEVELCLEAR;
+  sound("clear");
+  burst(380, 380, 96, 500);
+  shake = 0.27;
+}
+
+function startPeek() {
+  if (state !== PLAYING || peekTime > 0 || cooldown > 0) return;
+  peekTime = 2;
+  peeks++;
+  sound("peek");
+}
+
+function endPeek() {
+  if (peekTime > 0) {
+    peekTime = 0;
+    cooldown = 8;
+  }
+  peekReleased = false;
+}
+
+function releasePeek() {
+  if (state === PLAYING) endPeek();
+  if (state === PAUSED && peekTime > 0) peekReleased = true;
+}
+
+function updatePlay(dt) {
+  remaining = Math.max(0, remaining - dt);
+  if (remaining < 1e-8) {
+    remaining = 0;
+    state = GAMEOVER;
+    sound("fail");
+    return;
+  }
+  if (peekTime > 0) {
+    if (peekTime <= dt + 1e-8) {
+      const excess = Math.max(0, dt - peekTime);
+      endPeek();
+      cooldown -= excess;
+    } else {
+      peekTime -= dt;
+    }
+  } else {
+    cooldown = cooldown <= dt + 1e-8 ? 0 : cooldown - dt;
+  }
+  erosionNotice = Math.max(0, erosionNotice - dt);
+  if (level.erosion) {
+    erosionClock += dt;
+    if (erosionClock >= level.erosion - 1e-8) {
+      erosionClock = Math.max(0, erosionClock - level.erosion);
+      randomSwap();
+      selected = -1;
+      erosionNotice = 1.5;
+      flash = 0.42;
+      shake = 0.33;
+      sound("erosion");
+      checkClear();
+    }
+  }
+}
+
+function updateEffects(dt) {
+  shake = Math.max(0, shake - dt);
+  flash = Math.max(0, flash - dt);
+  offsetX = random(-17, 17) * shake;
+  offsetY = random(-12, 12) * shake;
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt;
+    if (p.life <= 0) {
+      particles.splice(i, 1);
+    } else {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 285 * dt;
+    }
+  }
+}
+
+function drawBackground() {
+  const bg = ctx.createRadialGradient(370, 250, 60, 540, 380, 660);
+  bg.addColorStop(0, "#1c2840");
+  bg.addColorStop(1, "#090d17");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = "#ffffff0d";
+  ctx.lineWidth = 1;
+  for (let x = -H; x < W; x += 48) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x + H, H);
+    ctx.stroke();
+  }
+}
+
+function drawBoard() {
+  const { x, y, size } = board;
+  const grid = level.grid, cell = size / grid, source = art.source;
+  const srcWidth = (source.naturalWidth || source.width) / grid;
+  const srcHeight = (source.naturalHeight || source.height) / grid;
+  ctx.fillStyle = "#040710";
+  ctx.fillRect(x - 6, y - 6, size + 12, size + 12);
+  ctx.strokeStyle = "#a88a55";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x - 5, y - 5, size + 10, size + 10);
+  ctx.fillStyle = "#0b101b";
+  ctx.fillRect(x, y, size, size);
+  if (state === LEVELCLEAR) {
+    ctx.drawImage(source, x, y, size, size);
+  } else {
+    for (let pos = 0; pos < tiles.length; pos++) {
+      const index = tiles[pos];
+      const px = x + (pos % grid) * cell, py = y + Math.floor(pos / grid) * cell;
+      const sx = (index % grid) * srcWidth, sy = Math.floor(index / grid) * srcHeight;
+      ctx.drawImage(source, sx, sy, srcWidth, srcHeight, px + 0.5, py + 0.5, cell - 1, cell - 1);
+    }
+  }
+  ctx.strokeStyle = "#00000045";
+  ctx.lineWidth = 4;
+  ctx.strokeRect(x + 2, y + 2, size - 4, size - 4);
+  if (state === PLAYING && peekTime > 0) {
+    ctx.save();
+    ctx.globalAlpha = 0.72;
+    ctx.drawImage(source, x, y, size, size);
+    ctx.restore();
+    ctx.save();
+    ctx.shadowColor = gold;
+    ctx.shadowBlur = 14;
+    ctx.strokeStyle = "#ffe2a7";
+    ctx.lineWidth = 3;
+    ctx.strokeRect(x + 2, y + 2, size - 4, size - 4);
+    ctx.restore();
+  }
+  if (selected >= 0 && state !== GAMEOVER) {
+    ctx.strokeStyle = "#ffdb83";
+    ctx.lineWidth = 5;
+    ctx.strokeRect(x + (selected % grid) * cell + 3,
+      y + Math.floor(selected / grid) * cell + 3, cell - 6, cell - 6);
+  }
+}
+
+function meter(x, y, width, fraction, color) {
+  ctx.fillStyle = "#2b3549";
+  ctx.fillRect(x, y, width, 5);
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y, width * fraction, 5);
+}
+
+function drawSidebar() {
+  const { x, y, w, h } = sidebar;
+  const left = x + 24, right = x + w - 24;
+  const clear = state === LEVELCLEAR;
+  const alert = !clear && remaining <= 20;
+  const rule = at => {
+    ctx.fillStyle = "#374154";
+    ctx.fillRect(left, at, right - left, 1);
+  };
+  const row = (key, value, at, color = cream) => {
+    label(key, left, at, 17, mutedText);
+    label(value, right, at, 18, color, 650, "right");
+  };
+  ctx.fillStyle = "#101929";
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = "#4e4b48";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  label("画作 0" + (levelIndex + 1) + " / 04", left, 63, 16, gold, 700);
+  label(muted ? "声音关" : "声音开", right, 63, 15, mutedText, 500, "right");
+  label("《" + level.name + "》", x + w / 2, 111, 27, cream, 750, "center");
+  rule(144);
+  label(clear ? "本关用时" : "剩余时间", left, 171, 16, mutedText);
+  label(level.grid + " × " + level.grid, right, 171, 16, mutedText, 600, "right");
+  label(formatTime(clear ? level.limit - remaining : remaining), left, 211, 48, alert ? red : gold, 700);
+  const timeFraction = remaining / level.limit;
+  meter(left, 242, right - left, clear ? 1 - timeFraction : timeFraction, alert ? red : gold);
+  row("本关步数", moves, 276);
+  row("灵视", clear || state === GAMEOVER ? "已结束" :
+    peekTime > 0 ? "灵视中" : cooldown > 0 ? "冷却 " + cooldown.toFixed(1) + "s" : "就绪",
+    311, peekTime > 0 && !clear && state !== GAMEOVER ? gold : cream);
+  row("本关偷看", peeks, 346);
+  if (clear) {
+    label("画作修复完成", left, 384, 19, gold, 750);
+  } else if (erosionNotice > 0) {
+    label("画作侵蚀！", left, 384, 20, red, 750);
+  } else {
+    const erosion = level.erosion ? Math.ceil(level.erosion - erosionClock) + "s 后侵蚀" : "本关无侵蚀";
+    label(erosion, left, 384, 16, mutedText);
+  }
+  if (art.fallback) label("当前使用占位画作", left, 416, 15, gold);
+  rule(440);
+  label("已完成关卡", left, 463, 16, gold, 700);
+  row("总用时", formatTime(completed.time), 492);
+  row("总步数", completed.moves, 520);
+  row("偷看次数", completed.peeks, 548);
+  rule(573);
+  if (clear) {
+    const last = levelIndex === levels.length - 1;
+    label(last ? "四幅画作已归位" : "下一幅 · " + levels[levelIndex + 1].name,
+      left, 610, 16, mutedText);
+    label(last ? "按 Enter 查看总评分" : "按 Enter 进入下一关", left, 655, 19, gold, 750);
+  } else {
+    label("左键 · 选中 / 交换", left, 598, 16);
+    label("按住空格 · 灵视", left, 626, 16);
+    label("Esc · 暂停 / 继续", left, 654, 16);
+    label("R · 重开本关", left, 682, 16);
+    label("M · 声音", right, 682, 16, mutedText, 500, "right");
+  }
+}
+
+function drawParticles() {
+  ctx.save();
+  for (const p of particles) {
+    ctx.globalAlpha = p.life / p.total;
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+  }
+  ctx.restore();
+}
+
+function drawBoardOverlay() {
+  const paused = state === PAUSED;
+  ctx.fillStyle = "#060b16bf";
+  ctx.fillRect(board.x, board.y, board.size, board.size);
+  ctx.fillStyle = "#121c30";
+  ctx.fillRect(89, 280, 582, 200);
+  ctx.strokeStyle = paused ? "#a88a55" : "#a75559";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(89.5, 280.5, 581, 199);
+  label(paused ? "已暂停" : "画作修复失败：时间耗尽", 380, 342, 35, paused ? gold : red, 750, "center");
+  if (paused) label("按 Esc 继续", 380, 395, 20, cream, 600, "center");
+  label("按 R 重开本关", 380, paused ? 432 : 410, 20, mutedText, 600, "center");
+}
+
+function drawHall() {
+  const center = (text, y, size, color = cream, weight = 500) =>
+    label(text, W / 2, y, size, color, weight, "center");
+  ctx.fillStyle = "#0f1829";
+  ctx.fillRect(140, 62, 800, 636);
+  ctx.strokeStyle = "#a98b59";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(140.5, 62.5, 799, 635);
+  ctx.strokeStyle = "#514539";
+  ctx.strokeRect(150.5, 72.5, 779, 615);
+  ctx.fillStyle = gold;
+  for (const x of [151, 929]) {
+    for (const y of [73, 687]) {
+      diamond(ctx, x, y, 5, 5);
+      ctx.fill();
+    }
+  }
+  center("记 忆 画 廊   /   修 复 档 案", 116, 16, gold, 700);
+  if (state === VICTORY) {
+    const { time, moves: steps, peeks: looks } = completed;
+    const grade = time <= 480 && steps <= 250 ? "S" :
+      time <= 600 && steps <= 350 ? "A" : time <= 720 && steps <= 450 ? "B" : "C";
+    const comments = {
+      S: "你让每一幅记忆都迅速而准确地归位。",
+      A: "你的修复稳健，四幅画作重现光彩。",
+      B: "你辨清了散落的线索，让画廊再度开门。",
+      C: "你坚持到最后，留住了四幅珍贵的记忆。"
+    };
+    center("画廊修复完成", 181, 42, cream, 800);
+    diamond(ctx, 540, 307, 79, 89);
+    ctx.fillStyle = "#252337";
+    ctx.fill();
+    ctx.strokeStyle = gold;
+    ctx.stroke();
+    center(grade, 313, 86, gold, 750);
+    center("总评分 · " + comments[grade], 415, 21, cream, 600);
+    const metrics = [["总用时", formatTime(time)], ["总步数", steps], ["偷看次数", looks]];
+    metrics.forEach(([key, value], index) => {
+      const x = 273 + index * 180;
+      ctx.fillStyle = "#19253a";
+      ctx.fillRect(x, 461, 174, 84);
+      label(key, x + 87, 482, 15, mutedText, 600, "center");
+      label(value, x + 87, 518, 25, gold, 700, "center");
+    });
+    center("按 R 重新开始整局", 598, 24, gold, 750);
+    center("Enter · 返回开始", 642, 17, mutedText);
+    return;
+  }
+  ctx.strokeStyle = "#937c54";
+  diamond(ctx, 540, 214, 69, 68);
+  ctx.stroke();
+  ctx.fillStyle = gold;
+  diamond(ctx, 540, 214, 39, 53);
+  ctx.fill();
+  ctx.fillStyle = "#0f1829";
+  diamond(ctx, 540, 214, 28, 21);
+  ctx.fill();
+  center("画境修复师：记忆画廊", 327, 48, cream, 800);
+  if (state === LOADING) {
+    center("正在加载画作...", 447, 24, cream, 650);
+    meter(340, 483, 400, loaded / levels.length, gold);
+    center(loaded + " / " + levels.length, 522, 19, mutedText);
+  } else {
+    center("在时间耗尽前交换拼块，修复记忆画廊的四幅画作。", 405, 21);
+    center("第三、四幅画作会定期侵蚀，随机交换两块。", 441, 19, mutedText);
+    center("鼠标左键 · 选中并交换     空格 · 按住灵视（最多 2 秒）", 498, 18);
+    center("Esc · 暂停 / 继续     R · 重开     M · 静音 / 取消静音", 535, 18, mutedText);
+    ctx.fillStyle = "#2e2933";
+    ctx.fillRect(391, 577, 298, 66);
+    ctx.strokeStyle = "#aa8a58";
+    ctx.strokeRect(391.5, 577.5, 297, 65);
+    center("按 Enter 开始", 610, 25, gold, 750);
+  }
+}
+
+function render() {
+  drawBackground();
+  if (state === START || state === LOADING || state === VICTORY) {
+    drawHall();
+    return;
+  }
+  ctx.save();
+  ctx.translate(offsetX, offsetY);
+  drawBoard();
+  drawSidebar();
+  drawParticles();
+  if (state === PAUSED || state === GAMEOVER) drawBoardOverlay();
+  ctx.restore();
+  if (flash > 0) {
+    ctx.save();
+    ctx.globalAlpha = flash;
+    ctx.strokeStyle = "#f44a57";
+    ctx.shadowColor = "#ff3c54";
+    ctx.shadowBlur = 23;
+    ctx.lineWidth = 10;
+    ctx.strokeRect(2, 2, W - 4, H - 4);
+    ctx.restore();
+  }
+}
+
+function frame(now) {
+  const dt = lastFrame === null ? 0 : Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
+  lastFrame = now;
+  if (state === PLAYING) updatePlay(dt);
+  if (state !== PAUSED) updateEffects(dt);
+  render();
+  if (state === LOADING && artworks.length === levels.length) startLevel(0);
+  requestAnimationFrame(frame);
+}
+
+canvas.addEventListener("pointerdown", unlockAudio);
+canvas.addEventListener("click", event => {
+  if (event.button !== 0 || state !== PLAYING) return;
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const x = (event.clientX - rect.left) * W / rect.width - board.x - offsetX;
+  const y = (event.clientY - rect.top) * H / rect.height - board.y - offsetY;
+  if (x < 0 || y < 0 || x >= board.size || y >= board.size) return;
+  const cell = board.size / level.grid;
+  const pos = Math.floor(y / cell) * level.grid + Math.floor(x / cell);
+  if (selected === pos) {
+    selected = -1;
+  } else if (selected < 0) {
+    selected = pos;
+    sound("select");
+  } else {
+    swap(selected, pos);
+    for (const p of [selected, pos]) {
+      burst(board.x + (p % level.grid + 0.5) * cell,
+        board.y + (Math.floor(p / level.grid) + 0.5) * cell, 10, 145);
+    }
+    moves++;
+    selected = -1;
+    sound("swap");
+    checkClear();
+  }
+});
+
+window.addEventListener("keydown", event => {
+  const key = event.key.toLowerCase();
+  const space = event.code === "Space" || key === " ";
+  if (!space && !["enter", "escape", "r", "m"].includes(key)) return;
+  event.preventDefault();
+  if (event.repeat) return;
+  unlockAudio();
+  if (space) {
+    startPeek();
+  } else if (key === "m") {
+    muted = !muted;
+    if (master) master.gain.value = muted ? 0 : 1;
+  } else if (key === "escape") {
+    if (state === PLAYING) {
+      state = PAUSED;
+      offsetX = offsetY = 0;
+    } else if (state === PAUSED) {
+      state = PLAYING;
+      if (peekReleased) endPeek();
+    }
+  } else if (key === "r") {
+    if (state === VICTORY) startGame();
+    if ([PLAYING, PAUSED, GAMEOVER].includes(state)) startLevel(levelIndex);
+  } else if (key === "enter") {
+    if (state === START) {
+      startGame();
+    } else if (state === LEVELCLEAR) {
+      if (levelIndex + 1 < levels.length) startLevel(levelIndex + 1);
+      else state = VICTORY;
+    } else if (state === VICTORY) {
+      state = START;
+    }
+  }
+});
+window.addEventListener("keyup", event => {
+  if (event.code === "Space" || event.key === " ") {
+    event.preventDefault();
+    releasePeek();
+  }
+});
+window.addEventListener("blur", releasePeek);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
